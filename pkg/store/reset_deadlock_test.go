@@ -14,18 +14,28 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestResetDataSetDoesNotDeadlockActiveHandles(t *testing.T) {
-	const timeout = 3 * time.Second
+const resetTimeout = 3 * time.Second
 
-	awaitDone := func(t *testing.T, done <-chan error, desc string) {
-		t.Helper()
-		select {
-		case err := <-done:
-			require.NoError(t, err)
-		case <-time.After(timeout):
-			t.Fatalf("timeout waiting for %s (possible deadlock)", desc)
-		}
+func awaitReset(t *testing.T, done <-chan error, desc string) {
+	t.Helper()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(resetTimeout):
+		t.Fatalf("timeout waiting for %s (possible deadlock)", desc)
 	}
+}
+
+func requireResetClosed(t *testing.T, wait usync.WaitCloser) {
+	t.Helper()
+	select {
+	case <-wait.Done():
+	default:
+		t.Fatal("reset returned before the handle finished closing")
+	}
+}
+
+func TestResetDataSetDoesNotDeadlockActiveHandles(t *testing.T) {
 
 	t.Run("del_run_id_with_multiple_tailing_aof_readers", func(t *testing.T) {
 		base := t.TempDir()
@@ -43,7 +53,6 @@ func TestResetDataSetDoesNotDeadlockActiveHandles(t *testing.T) {
 		// Mirror 1 local output reader + 2 follower readers tailing the same AOF segment at EOF.
 		const readerCount = 3
 		readers := make([]*Reader, readerCount)
-		waits := make([]usync.WaitCloser, readerCount)
 		probes := make([]*aofTailWaitProbe, readerCount)
 
 		for i := 0; i < readerCount; i++ {
@@ -57,7 +66,11 @@ func TestResetDataSetDoesNotDeadlockActiveHandles(t *testing.T) {
 			wait := usync.NewWaitCloser(nil)
 			rd.Start(wait)
 			readers[i] = rd
-			waits[i] = wait
+			t.Cleanup(func() {
+				rd.Close()
+				wait.Close(nil)
+				wait.WgWait()
+			})
 			probes[i] = probe
 
 			buf := make([]byte, 3)
@@ -70,7 +83,7 @@ func TestResetDataSetDoesNotDeadlockActiveHandles(t *testing.T) {
 		for i, probe := range probes {
 			select {
 			case <-probe.eof:
-			case <-time.After(timeout):
+			case <-time.After(resetTimeout):
 				t.Fatalf("reader %d did not reach EOF polling loop", i)
 			}
 		}
@@ -80,18 +93,11 @@ func TestResetDataSetDoesNotDeadlockActiveHandles(t *testing.T) {
 			delDone <- s.DelRunId("run-1")
 		}()
 
-		awaitDone(t, delDone, "DelRunId with active tailing AOF readers")
+		awaitReset(t, delDone, "DelRunId with active tailing AOF readers")
 
 		// Every reader registered on the old segment must be closed (none skipped).
-		for i, rd := range readers {
-			select {
-			case <-rd.aof.wait.Done():
-			case <-time.After(timeout):
-				t.Fatalf("reader %d was not closed by resetDataSet", i)
-			}
-			rd.Close()
-			waits[i].Close(nil)
-			waits[i].WgWait()
+		for _, rd := range readers {
+			requireResetClosed(t, rd.aof.wait)
 		}
 		require.Zero(t, oldAof.Ref())
 		require.Empty(t, s.RunId())
@@ -106,10 +112,17 @@ func TestResetDataSetDoesNotDeadlockActiveHandles(t *testing.T) {
 		pr, pw := io.Pipe()
 		aw, err := s.GetAofWritter(pr, 100)
 		require.NoError(t, err)
+		oldAof := s.getDataSet().FindAof(100)
+		require.EqualValues(t, 1, oldAof.Ref())
 		aw.Start()
 
 		stopWrite := make(chan struct{})
 		var wg sync.WaitGroup
+		t.Cleanup(func() {
+			close(stopWrite)
+			_ = pw.Close()
+			wg.Wait()
+		})
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -130,7 +143,7 @@ func TestResetDataSetDoesNotDeadlockActiveHandles(t *testing.T) {
 		// Wait until AofWriter has ingested at least one chunk.
 		require.Eventually(t, func() bool {
 			return aw.Right() > 100
-		}, timeout, 5*time.Millisecond)
+		}, resetTimeout, 5*time.Millisecond)
 
 		resetDone := make(chan error, 1)
 		var rw *RdbWriter
@@ -140,11 +153,10 @@ func TestResetDataSetDoesNotDeadlockActiveHandles(t *testing.T) {
 			resetDone <- err
 		}()
 
-		awaitDone(t, resetDone, "GetRdbWriter resetDataSet with active AOF writer")
-		close(stopWrite)
-		_ = pw.Close()
-		wg.Wait()
-		require.NoError(t, rw.Close())
+		awaitReset(t, resetDone, "GetRdbWriter resetDataSet with active AOF writer")
+		defer rw.Close()
+		requireResetClosed(t, aw.wait)
+		require.Zero(t, oldAof.Ref())
 	})
 
 	t.Run("del_run_id_with_active_rdb_writer_and_reader", func(t *testing.T) {
@@ -166,6 +178,11 @@ func TestResetDataSetDoesNotDeadlockActiveHandles(t *testing.T) {
 		require.False(t, rd.IsAof())
 		wait := usync.NewWaitCloser(nil)
 		rd.Start(wait)
+		t.Cleanup(func() {
+			rd.Close()
+			wait.Close(nil)
+			wait.WgWait()
+		})
 
 		oldRdb := s.getDataSet().GetRdb()
 		require.NotNil(t, oldRdb)
@@ -176,11 +193,9 @@ func TestResetDataSetDoesNotDeadlockActiveHandles(t *testing.T) {
 			delDone <- s.DelRunId("run-1")
 		}()
 
-		awaitDone(t, delDone, "DelRunId with active RDB writer and reader")
-		_ = pw.Close()
-		rd.Close()
-		wait.Close(nil)
-		wait.WgWait()
+		awaitReset(t, delDone, "DelRunId with active RDB writer and reader")
+		requireResetClosed(t, rw.wait)
+		requireResetClosed(t, rd.rdb.wait)
 		require.Zero(t, oldRdb.Ref())
 	})
 }

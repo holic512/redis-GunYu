@@ -23,7 +23,7 @@ type RdbReader struct {
 	writer   io.WriteCloser
 	offset   int64
 	size     int64
-	wait     usync.WaitCloser
+	wait     *dataSetHandle
 	observer atomic.Pointer[Observer]
 }
 
@@ -59,7 +59,7 @@ func newRdbReader(w io.WriteCloser, rdbFilePath string, offset int64, rdbSize in
 		size:     rdbSize,
 		offset:   offset,
 	}
-	r.wait = usync.NewWaitCloser(func(err error) {
+	r.wait = newDataSetHandle(func(err error) {
 		r.close()
 	})
 

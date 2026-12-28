@@ -28,7 +28,7 @@ type RdbWriter struct {
 	pumped   atomic.Int64
 	observer atomic.Pointer[Observer]
 	dir      string
-	wait     usync.WaitCloser
+	wait     *dataSetHandle
 }
 
 type RdbFile struct {
@@ -84,7 +84,7 @@ func NewRdbWriter(id string, r io.Reader, rdbDir string, offset int64, rdbSize i
 	}
 	var obr Observer = &observerProxy{}
 	s.observer.Store(&obr)
-	s.wait = usync.NewWaitCloser(func(err error) {
+	s.wait = newDataSetHandle(func(err error) {
 		s.close()
 	})
 

@@ -38,7 +38,7 @@ type AofRotateReader struct {
 	verifyCrc bool
 	aof       aofStorer
 	observer  atomic.Pointer[Observer]
-	wait      usync.WaitCloser
+	wait      *dataSetHandle
 }
 
 func NewAofRotateReader(dir string, offset int64, aof aofStorer, writer io.WriteCloser, verifyCrc bool) (*AofRotateReader, error) {
@@ -51,7 +51,7 @@ func NewAofRotateReader(dir string, offset int64, aof aofStorer, writer io.Write
 		aof:       aof,
 		logger:    log.WithLogger(config.LogModuleName("[AofRotateReader] ")),
 	}
-	r.wait = usync.NewWaitCloser(func(err error) {
+	r.wait = newDataSetHandle(func(err error) {
 		r.close()
 	})
 
@@ -95,10 +95,13 @@ func (r *AofRotateReader) pump() (err error) {
 	var n int
 	p := make([]byte, 8192)
 	for {
-		if r.wait.IsClosed() {
+		if r.wait.stopping() {
 			break
 		}
 		n, err = r.read(p)
+		if r.wait.stopping() {
+			return nil
+		}
 		if n > 0 {
 			if _, err = r.writer.Write(p[:n]); err != nil {
 				break
@@ -238,6 +241,9 @@ func (r *AofRotateReader) tryReadNextFile(offset int64) error {
 	if err != nil {
 		r.logger.Errorf("close error : %v", err)
 	}
+	if r.wait.stopping() {
+		return nil
+	}
 	return r.openFile(offset)
 }
 
@@ -264,34 +270,26 @@ func (r *AofRotateReader) readHeader() error {
 }
 
 func (r *AofRotateReader) read(buf []byte) (n int, err error) {
-	// if get io.EOF, must check new aof file or orphan file descriptor
-	// if r.pos < headerSize {
-	// 	if err := r.ReadHeader(); err != nil {
-	// 		return 0, err
-	// 	}
-	// }
-
 	r.mux.Lock()
 	defer r.mux.Unlock()
 
-	n, err = r.file.Read(buf)
-
-	for err == io.EOF && !r.wait.IsClosed() {
-		// new aof?
-		if r.left != r.aof.lastSeg() {
-			r.tryReadNextFile(r.right)
+	for !r.wait.stopping() {
+		n, err = r.file.Read(buf)
+		if err != io.EOF {
+			r.right += int64(n)
+			r.pos += int64(n)
+			return n, err
+		}
+		// lastSeg can block across detach. Do not follow a successor from
+		// the old directory or read one opened during a concurrent reset.
+		if r.left != r.aof.lastSeg() && !r.wait.stopping() {
+			if err := r.tryReadNextFile(r.right); err != nil && r.file == nil {
+				return 0, err
+			}
 		}
 		time.Sleep(time.Millisecond * 10)
-		n, err = r.file.Read(buf)
 	}
-	if err != nil {
-		return 0, err
-	}
-	if n > 0 {
-		r.right += int64(n)
-		r.pos += int64(n)
-	}
-	return n, nil
+	return 0, nil
 }
 
 func (r *AofRotateReader) close() error {

@@ -115,10 +115,13 @@ func (w *AofWriter) ingest() (err error) {
 	p := make([]byte, 1024*4)
 	n := 0
 	for {
-		if w.wait.IsClosed() {
+		if w.wait.stopping() {
 			break
 		}
 		n, err = w.reader.Read(p)
+		if w.wait.stopping() {
+			return nil
+		}
 		if n > 0 {
 			if err = w.write(p[:n]); err != nil {
 				err = fmt.Errorf("aof writer error : %w", err)
@@ -155,7 +158,7 @@ type AofRotater struct {
 	maxLogSize    int64
 	observer      atomic.Pointer[Observer]
 	aofClosed     atomic.Bool
-	wait          usync.WaitCloser
+	wait          *dataSetHandle
 	dirtyDataSize atomic.Int64
 	lastFlushTime time.Time
 	flushPolicy   config.FlushPolicy
@@ -170,7 +173,7 @@ func NewAofRotater(id string, dir string, offset int64, maxLogSize int64, flush 
 		flushPolicy: flush,
 	}
 
-	w.wait = usync.NewWaitCloser(func(error) {
+	w.wait = newDataSetHandle(func(error) {
 		w.close()
 	})
 	var obr Observer = &observerProxy{}
@@ -242,7 +245,7 @@ var (
 func (w *AofRotater) write(buf []byte) error {
 	w.mux.Lock()
 	defer w.mux.Unlock()
-	if w.wait.IsClosed() { //fast path
+	if w.wait.stopping() { //fast path
 		return io.EOF
 	}
 
@@ -260,9 +263,9 @@ func (w *AofRotater) write(buf []byte) error {
 		return err
 	}
 
-	if w.filesize > w.maxLogSize {
+	if w.filesize > w.maxLogSize && !w.wait.stopping() {
 		err = w.closeAof()
-		if err != nil {
+		if err != nil || w.wait.stopping() {
 			return err
 		}
 		err = w.openFile(w.right.Load())

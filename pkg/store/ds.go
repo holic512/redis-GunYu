@@ -1,3 +1,11 @@
+// @file ds.go
+// @project redis-GunYu
+// @module store
+// @description Track snapshot and log lifetimes independently of segment references.
+// @logic Stop detached handles, then drain close callbacks outside the index locks.
+// @dependencies pkg/sync, pkg/log
+// @index_tags dataset, rotation, reset
+// @author holic512
 package store
 
 import (
@@ -8,6 +16,7 @@ import (
 	"sync/atomic"
 
 	"github.com/mgtv-tech/redis-GunYu/pkg/log"
+	usync "github.com/mgtv-tech/redis-GunYu/pkg/sync"
 )
 
 // dataSet
@@ -228,10 +237,52 @@ func newDataSet(rdb *dataSetRdb, aofs []*dataSetAof) *dataSet {
 
 type dataSet struct {
 	mux        sync.RWMutex
+	closing    atomic.Bool
+	handles    map[*dataSetHandle]struct{}
 	rdb        *dataSetRdb
 	aofSegs    []*dataSetAof // aof segments
 	aofMap     map[int64]*dataSetAof
 	lastAofSeg atomic.Int64
+}
+
+// Segment references pin files for GC, but disappear between Close and Open
+// during rotation. Track the underlying handle until its final close returns.
+type dataSetHandle struct {
+	usync.WaitCloser
+	ds *dataSet
+}
+
+func newDataSetHandle(stop func(error)) *dataSetHandle {
+	return &dataSetHandle{WaitCloser: usync.NewWaitCloser(stop)}
+}
+
+// Storer.mux excludes reset until registration. Standalone file readers and
+// writers have no owner; a managed handle keeps the same one across rotations.
+func (ds *dataSet) track(h *dataSetHandle) {
+	h.ds = ds
+	ds.mux.Lock()
+	if ds.handles == nil {
+		ds.handles = make(map[*dataSetHandle]struct{})
+	}
+	ds.handles[h] = struct{}{}
+	ds.mux.Unlock()
+}
+
+// Stop AOF rotation at detach, even if closing another handle blocks.
+func (h *dataSetHandle) stopping() bool {
+	return (h.ds != nil && h.ds.closing.Load()) || h.IsClosed()
+}
+
+func (h *dataSetHandle) Close(err error) bool {
+	if !h.WaitCloser.Close(err) {
+		return false
+	}
+	if h.ds != nil {
+		h.ds.mux.Lock()
+		delete(h.ds.handles, h)
+		h.ds.mux.Unlock()
+	}
+	return true
 }
 
 func (ds *dataSet) TruncateGap() (*dataSetRdb, []*dataSetAof) {
@@ -313,15 +364,24 @@ func (ds *dataSet) InRange(offset int64) bool {
 }
 
 func (ds *dataSet) Close() {
+	ds.closing.Store(true)
 	ds.mux.Lock()
 	rdb := ds.rdb
-	aof := append([]*dataSetAof(nil), ds.aofSegs...)
 	ds.mux.Unlock()
 	if rdb != nil {
 		rdb.Close()
 	}
-	for _, a := range aof {
-		a.Close()
+	ds.CloseAofWriter()
+
+	// Include handles between segments and callbacks already running in a
+	// concurrent Close. A second Close alone does not wait for those callbacks.
+	ds.mux.Lock()
+	handles := ds.handles
+	ds.handles = nil
+	ds.mux.Unlock()
+	for h := range handles {
+		h.Close(nil)
+		<-h.Done()
 	}
 }
 

@@ -1,3 +1,11 @@
+// @file store.go
+// @project redis-GunYu
+// @module store
+// @description Coordinate run directories and managed RDB/AOF handles.
+// @logic Detach the old data set and drain its handles before directory reuse.
+// @dependencies pkg/io/pipe, pkg/sync, pkg/log, config
+// @index_tags storer, reset, run-id
+// @author holic512
 package store
 
 import (
@@ -154,6 +162,7 @@ func (s *Storer) DelRunId(id string) error {
 		}
 		return err
 	}
+	s.resetDataSet()
 	err = os.RemoveAll(dir)
 	if err != nil {
 		return err
@@ -161,7 +170,6 @@ func (s *Storer) DelRunId(id string) error {
 
 	s.dir = ""
 	s.runId = ""
-	s.resetDataSet()
 
 	return nil
 }
@@ -170,14 +178,16 @@ func (s *Storer) resetDataSet() {
 	s.logger.Debugf("Storer reset dataset : %s", s.dir)
 
 	s.dataSetMux.Lock()
-	ra := s.dataSet
+	old := s.dataSet
+	// Block new segment transitions before lastSeg can see the empty index.
+	old.closing.Store(true)
 	s.dataSet = newDataSet(nil, nil)
 	s.dataSetMux.Unlock()
 
-	if ra != nil {
-		ra.Close()
-	}
+	old.Close()
+}
 
+func (s *Storer) clearRunDir() {
 	filepath.Walk(s.dir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return nil
@@ -277,6 +287,7 @@ func (s *Storer) GetReader(offset int64, verifyCrc bool) (*Reader, error) {
 				rd.left = left
 				rd.logger = log.WithLogger(config.LogModuleName("[Reader(rdb)] "))
 				rdb.AddReader(rr)
+				ds.track(rr.wait)
 				rr.SetObserver(&observerProxy{
 					close: s.newRdbRCloseObserver(rr, rdb),
 				})
@@ -305,32 +316,24 @@ func (s *Storer) GetReader(offset int64, verifyCrc bool) (*Reader, error) {
 	}
 
 	aof.AddReader(rr)
+	ds.track(rr.wait)
+	// The empty tail may be removed from the index before the reader closes.
+	// Release the exact segment acquired, even if its offset has been reused.
 	rr.SetObserver(&observerProxy{
-		open:  s.newAofROpenObserver(rr, ds),
-		close: s.newAofRCloseObserver(rr, ds),
+		open: func(args ...interface{}) {
+			aof = ds.FindAof(args[0].(int64))
+			if aof != nil {
+				aof.AddReader(rr)
+			}
+		},
+		close: func(...interface{}) {
+			if aof != nil {
+				aof.DelReader(rr)
+			}
+		},
 	})
 
 	return rd, nil
-}
-
-func (s *Storer) newAofROpenObserver(reader *AofRotateReader, ra *dataSet) func(args ...interface{}) {
-	return func(args ...interface{}) {
-		offset := args[0].(int64)
-		aof := ra.FindAof(offset)
-		if aof != nil {
-			aof.AddReader(reader)
-		}
-	}
-}
-
-func (s *Storer) newAofRCloseObserver(reader *AofRotateReader, ra *dataSet) func(args ...interface{}) {
-	return func(args ...interface{}) {
-		offset := args[0].(int64)
-		aof := ra.FindAof(offset)
-		if aof != nil {
-			aof.DelReader(reader)
-		}
-	}
 }
 
 func (s *Storer) newRdbRCloseObserver(r *RdbReader, rdb *dataSetRdb) func(args ...interface{}) {
@@ -344,6 +347,7 @@ func (s *Storer) GetRdbWriter(r io.Reader, offset int64, rdbSize int64) (*RdbWri
 	defer s.mux.Unlock()
 
 	s.resetDataSet()
+	s.clearRunDir()
 
 	w, err := NewRdbWriter(s.Id, r, s.dir, offset, rdbSize)
 	if err != nil {
@@ -358,6 +362,7 @@ func (s *Storer) GetRdbWriter(r io.Reader, offset int64, rdbSize int64) (*RdbWri
 	ds := newDataSet(rdb, nil)
 	s.dataSet = ds
 	rdb.AddWriter(w)
+	ds.track(w.wait)
 	s.dataSetMux.Unlock()
 
 	obr := &observerProxy{
@@ -399,11 +404,12 @@ func (s *Storer) GetAofWritter(r io.Reader, offset int64) (*AofWriter, error) {
 	s.dataSetMux.Unlock()
 
 	aofSeg.SetWriter(w)
+	ds.track(w.wait)
 
 	proxy := &observerProxy{
 		open:  s.newAofWOpenObserver(w, ds),
 		close: s.newAofWCloseObserver(w, ds),
-		write: s.newAofWriteObserver(),
+		write: s.newAofWriteObserver(ds),
 	}
 	w.SetObserver(proxy)
 
@@ -414,11 +420,10 @@ func (s *Storer) lastSeg() int64 {
 	return s.getDataSet().LastAofSeg()
 }
 
-func (s *Storer) newAofWriteObserver() func(args ...interface{}) {
+func (s *Storer) newAofWriteObserver(ds *dataSet) func(args ...interface{}) {
 	return func(args ...interface{}) {
 		left := args[0].(int64)
 		size := args[1].(int64)
-		ds := s.getDataSet()
 		aof := ds.FindAof(left)
 		if aof != nil {
 			aof.incrSize(size)
@@ -447,11 +452,6 @@ func (s *Storer) newAofWCloseObserver(w *AofWriter, ds *dataSet) func(args ...in
 		offset := args[0].(int64)
 		size := args[1].(int64)
 
-		if size == 0 {
-			ds.trimLastEmptyAof()
-			return
-		}
-
 		aof := ds.FindAof(offset)
 		if aof == nil {
 			s.logger.Errorf("aofClose file does not exist : %d", offset)
@@ -459,6 +459,9 @@ func (s *Storer) newAofWCloseObserver(w *AofWriter, ds *dataSet) func(args ...in
 		}
 		aof.SetSize(size)
 		aof.DelWriter(w)
+		if size == 0 {
+			ds.trimLastEmptyAof()
+		}
 	}
 }
 
